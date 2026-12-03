@@ -10,7 +10,7 @@ use rmcp::ErrorData;
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ListToolsResult,
-    PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+    PaginatedRequestParams, ResourceContents, ServerCapabilities, ServerConfig, Tool,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
@@ -25,6 +25,10 @@ use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinHandle;
 use url::Url;
 
+use super::support::png;
+
+const TEXT_PDF: &[u8] = include_bytes!("../fixtures/text.pdf");
+
 /// The token [`McpAuth::Token`] accepts.
 pub const TOKEN: &str = "mcp-secret-token";
 /// Calls of `echo` with this text are refused with 403, without a `WWW-Authenticate` header.
@@ -35,6 +39,9 @@ pub const INSUFFICIENT_SCOPE: &str = "insufficient scope";
 pub const LOSE_RESULT: &str = "lose result";
 /// Calls of `echo` with this text run, but answer only after [`MockMcp::release`].
 pub const HOLD: &str = "hold";
+/// Calls of `echo` with this text return a PNG image, 2 × 1 px, and `text.pdf` as an embedded
+/// resource.
+pub const FILES: &str = "files";
 /// The delay of [`MockMcp::slow_down`].
 const SLOW_DOWN: Duration = Duration::from_millis(200);
 
@@ -291,6 +298,17 @@ impl ServerHandler for EchoServer {
         if text == HOLD {
             self.hold.held.notify_one();
             self.hold.released.acquire().await.unwrap().forget();
+        }
+        if text == FILES {
+            let encode = |content: &[u8]| base64::engine::general_purpose::STANDARD.encode(content);
+            let pdf = ResourceContents::blob(encode(TEXT_PDF), "mock://text.pdf")
+                .with_mime_type("application/pdf");
+            return Ok(CallToolResult::success(vec![
+                ContentBlock::text("Two files"),
+                ContentBlock::image(encode(&png(2, 1)), "image/png"),
+                ContentBlock::resource(pdf),
+            ])
+            .into());
         }
         Ok(CallToolResult::success(vec![ContentBlock::text(format!("echo: {text}"))]).into())
     }

@@ -213,7 +213,7 @@ async fn prepare(
         attachments,
     )
     .with_auto_commit(profile.auto_commit)
-    .with_mcp_servers(state.mcp.clone(), mcp_servers);
+    .with_mcp_servers(state.mcp.clone(), state.extractor.clone(), mcp_servers);
     let system = system_prompt(&profile, generation.client.utc_offset, &scoped, &tools);
     let definitions = tools.definitions();
     Ok(Prepared {

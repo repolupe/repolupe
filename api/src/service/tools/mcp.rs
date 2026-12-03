@@ -12,16 +12,25 @@
 //!
 //! The model sees only errors and short results of the tools: the results are stored for
 //! [`super::RUN_SCRIPT`], so the model processes them with scripts instead of reading them, see
-//! [`super::support::results`].
+//! [`super::support::results`]. Files in a result are part of it as text: the first image is
+//! also shown to the model, like [`super::READ_FILE`] shows one, and documents (PDFs) are
+//! converted to Markdown, see [`crate::service::extraction`]. Other files are only described.
 
-use super::support::MAX_OUTPUT_CHARS;
 use super::support::results::{ResultValue, StoredResults};
+use super::support::{MAX_OUTPUT_CHARS, format_size};
 use super::{Call, ToolError, ToolOutput};
+use crate::config::error::AppError;
+use crate::model::document_extraction::DocumentExtraction;
 use crate::model::mcp_server::McpTool;
-use crate::service::llm::ToolDefinition;
+use crate::service::extraction::{self, DocumentExtractor, MAX_DOCUMENT_SIZE};
+use crate::service::image::{self, MAX_IMAGE_BYTES};
+use crate::service::llm::{Image, ToolDefinition};
 use crate::service::mcp::{
     ConnectError, McpClient, McpSession, McpTarget, hide_url, maybe_processed, service_error,
 };
+use crate::service::pdf;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{DateTime, Utc};
 use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, ResourceContents};
 use serde_json::{Map, Value};
@@ -37,6 +46,10 @@ const MAX_NAME_LENGTH: usize = 64;
 const MAX_SLUG_LENGTH: usize = 20;
 const HASH_LENGTH: usize = 8;
 const CALL_TIMEOUT: Duration = Duration::from_mins(2);
+/// How long converting a document in a result may take, with the wait for a conversion that
+/// is running. The call is not repeated, as it may have side effects, so the result is returned
+/// without the text of a document that took longer.
+const CONVERSION_TIMEOUT: Duration = Duration::from_mins(2);
 /// OpenAI accepts at most 128 tools per request, which leaves room for the built-in ones.
 const MAX_TOOLS: usize = 100;
 /// Some 30k to 40k tokens, sent with every request of an answer.
@@ -58,6 +71,8 @@ pub(crate) struct McpServerTools {
 #[derive(Default)]
 pub(super) struct McpTools {
     client: Option<Arc<McpClient>>,
+    /// Converts the documents in results.
+    extractor: Option<Arc<DocumentExtractor>>,
     servers: Vec<Server>,
     /// The name the model calls a tool by, to its server and tool.
     names: BTreeMap<String, (usize, usize)>,
@@ -81,12 +96,20 @@ pub(super) struct Args {
 }
 
 impl McpTools {
-    pub(super) fn new(client: Arc<McpClient>, servers: Vec<McpServerTools>) -> Self {
-        Self::build(Some(client), servers)
+    pub(super) fn new(
+        client: Arc<McpClient>,
+        extractor: Arc<DocumentExtractor>,
+        servers: Vec<McpServerTools>,
+    ) -> Self {
+        Self::build(Some(client), Some(extractor), servers)
     }
 
     /// Without a client for tests, which then can't connect.
-    fn build(client: Option<Arc<McpClient>>, mut servers: Vec<McpServerTools>) -> Self {
+    fn build(
+        client: Option<Arc<McpClient>>,
+        extractor: Option<Arc<DocumentExtractor>>,
+        mut servers: Vec<McpServerTools>,
+    ) -> Self {
         select(&mut servers);
         let mut slugs = BTreeSet::new();
         let mut names = BTreeMap::new();
@@ -129,6 +152,7 @@ impl McpTools {
             .collect();
         Self {
             client,
+            extractor,
             servers,
             names,
         }
@@ -224,11 +248,144 @@ impl McpTools {
         if result.is_error == Some(true) {
             return Err(ToolError::Invalid(error_text(result)));
         }
-        let content = match result_value(result) {
+        let received = self.receive(server, result).await?;
+        let content = match received.value {
             Some(value) => results.store(value)?,
             None => "The tool returned nothing.".to_string(),
         };
-        Ok(ToolOutput::text(content))
+        Ok(ToolOutput {
+            image: received.image,
+            ..ToolOutput::text(content)
+        })
+    }
+
+    /// What the tool returned: its structured content, or else its content as text, parsed if
+    /// it is a JSON object or array, as tools often return JSON as text. The first image in the
+    /// content is shown to the model, and documents are converted to Markdown unless the
+    /// structured content replaces the text.
+    async fn receive(
+        &self,
+        server: &Server,
+        result: CallToolResult,
+    ) -> Result<Received, ToolError> {
+        let structured = result.structured_content;
+        let mut image = None;
+        let mut texts = Vec::new();
+        for block in result.content {
+            let text = match block {
+                ContentBlock::Image(block) => {
+                    let file = File {
+                        label: "Image".to_string(),
+                        mime_type: Some(block.mime_type),
+                        data: block.data,
+                    };
+                    self.read_file(server, file, &mut image, false).await?
+                }
+                ContentBlock::Resource(resource) => match resource.resource {
+                    ResourceContents::BlobResourceContents {
+                        uri,
+                        mime_type,
+                        blob,
+                        ..
+                    } => {
+                        let file = File {
+                            label: format!("Resource {uri}"),
+                            mime_type,
+                            data: blob,
+                        };
+                        let convert = structured.is_none();
+                        self.read_file(server, file, &mut image, convert).await?
+                    }
+                    resource => describe(ContentBlock::resource(resource)),
+                },
+                block => describe(block),
+            };
+            texts.push(text);
+        }
+        let value = match structured {
+            Some(structured) => Some(ResultValue::Json(structured)),
+            None => text_value(texts.join("\n\n")),
+        };
+        Ok(Received { value, image })
+    }
+
+    /// The text for `file`, a file in a result. An image is put into `image` if there is none
+    /// yet, a document converted to Markdown if `convert`.
+    async fn read_file(
+        &self,
+        server: &Server,
+        file: File,
+        image: &mut Option<Image>,
+        convert: bool,
+    ) -> Result<String, ToolError> {
+        let File {
+            label,
+            mime_type,
+            data,
+        } = file;
+        let declared = mime_type.as_deref().unwrap_or("binary");
+        // About the size decoded
+        let size = (data.len() / 4 * 3) as u64;
+        if size > MAX_DOCUMENT_SIZE {
+            return Ok(format!(
+                "[{label} ({declared}, {}) not shown, it is too large]",
+                format_size(size)
+            ));
+        }
+        let Ok(content) = BASE64.decode(data.trim()) else {
+            return Ok(format!(
+                "[{label} ({declared}) not shown, it is not valid base64]"
+            ));
+        };
+        let size = content.len() as u64;
+        match file_kind(mime_type.as_deref(), &content) {
+            Some(FileKind::Image) if image.is_some() => Ok(format!(
+                "[{label} ({declared}) not shown, only the first image of a result is]"
+            )),
+            Some(FileKind::Image) if size > MAX_IMAGE_BYTES => Ok(format!(
+                "[{label} ({declared}, {}) not shown, it is too large]",
+                format_size(size)
+            )),
+            Some(FileKind::Image) => {
+                // Decoding and scaling a photo takes a while
+                let prepared = tokio::task::spawn_blocking(move || image::prepare(&content))
+                    .await
+                    .map_err(|e| {
+                        AppError::InternalServerError(format!("Preparing an image failed: {e}"))
+                    })?;
+                Ok(match prepared {
+                    Ok(prepared) => {
+                        *image = Some(prepared.image);
+                        format!("[{label}: {}, shown to you]", prepared.description)
+                    }
+                    Err(e) => format!("[{label} can't be shown. {e}.]"),
+                })
+            }
+            Some(FileKind::Document(mime_type)) if convert => {
+                let extractor = self.extractor.as_ref().ok_or_else(|| {
+                    AppError::InternalServerError("MCP tools without the extractor".to_string())
+                })?;
+                let log_label = format!("a document of MCP server {}", server.target.id);
+                let extraction = extractor
+                    .convert_now(&log_label, content, mime_type, CONVERSION_TIMEOUT)
+                    .await;
+                Ok(match extraction {
+                    DocumentExtraction::Completed { markdown, ocr } => {
+                        let ocr = if ocr {
+                            ", its scanned pages recognized with OCR, so the text may contain \
+                            errors"
+                        } else {
+                            ""
+                        };
+                        format!("[{label} ({mime_type}), as Markdown{ocr}]\n\n{markdown}")
+                    }
+                    DocumentExtraction::Failed { error } => {
+                        format!("[{label} could not be converted to text. {error}.]")
+                    }
+                })
+            }
+            _ => Ok(format!("[{label} ({declared}) not shown]")),
+        }
     }
 
     /// The session with the server, connecting on the first call. Calls running at the same
@@ -302,7 +459,7 @@ impl McpTools {
 impl McpTools {
     /// The tools `tools` of a server named `name`, without a client, so calls fail.
     pub(super) fn unconnected(name: &str, tools: &[&str]) -> Self {
-        Self::build(None, vec![tests::server(name, tools)])
+        Self::build(None, None, vec![tests::server(name, tools)])
     }
 }
 
@@ -354,13 +511,47 @@ pub(crate) fn definition_bytes(tool: &McpTool, schema_bytes: usize) -> usize {
     schema_bytes.saturating_add(tool.name.len() + about.map_or(0, String::len))
 }
 
-/// What the tool returned: its structured content, or else its content as text, parsed if it
-/// is a JSON object or array, as tools often return JSON as text. `None` if it returned nothing.
-fn result_value(result: CallToolResult) -> Option<ResultValue> {
-    if let Some(structured) = result.structured_content {
-        return Some(ResultValue::Json(structured));
+/// What a successful call returned, see [`McpTools::receive`].
+struct Received {
+    /// `None` if the tool returned nothing.
+    value: Option<ResultValue>,
+    image: Option<Image>,
+}
+
+/// An image or an embedded resource with binary content in a result.
+struct File {
+    /// What the model calls it, e.g. `Resource <uri>`.
+    label: String,
+    mime_type: Option<String>,
+    /// Base64.
+    data: String,
+}
+
+enum FileKind {
+    /// One [`image::prepare`] takes.
+    Image,
+    /// One that is converted to Markdown, of this MIME type.
+    Document(&'static str),
+}
+
+/// What `content`, a file declared as `mime_type`, is: by its signature first, since servers
+/// often declare a generic type (`application/octet-stream`) or another image type, else by
+/// `mime_type`, without its parameters and in any case, e.g. for a PDF with bytes before its
+/// header.
+fn file_kind(mime_type: Option<&str>, content: &[u8]) -> Option<FileKind> {
+    if image::mime_type(content).is_some() {
+        return Some(FileKind::Image);
     }
-    let text = content_text(result.content);
+    if content.starts_with(b"%PDF-") {
+        return Some(FileKind::Document(pdf::MIME_TYPE));
+    }
+    let essence = mime_type?.split(';').next()?.trim().to_ascii_lowercase();
+    extraction::document_type(&essence).map(FileKind::Document)
+}
+
+/// The text of a result, parsed if it is a JSON object or array, as tools often return JSON as
+/// text. `None` if it is empty.
+fn text_value(text: String) -> Option<ResultValue> {
     if text.is_empty() {
         return None;
     }
@@ -392,29 +583,34 @@ fn error_text(result: CallToolResult) -> String {
     }
 }
 
-/// The content as text. Images and audio are only described, since tool results are text here.
+/// The content as text, with images and other files only described.
 fn content_text(content: Vec<ContentBlock>) -> String {
     content
         .into_iter()
-        .map(|block| match block {
-            ContentBlock::Text(text) => text.text,
-            ContentBlock::Image(image) => format!("[An image ({}) not shown]", image.mime_type),
-            ContentBlock::Audio(audio) => format!("[Audio ({}) not shown]", audio.mime_type),
-            ContentBlock::Resource(resource) => match resource.resource {
-                ResourceContents::TextResourceContents { uri, text, .. } => {
-                    format!("[Resource {uri}]\n{text}")
-                }
-                ResourceContents::BlobResourceContents { uri, mime_type, .. } => format!(
-                    "[Resource {uri} ({}) not shown]",
-                    mime_type.as_deref().unwrap_or("binary")
-                ),
-                _ => "[A resource of an unknown kind not shown]".to_string(),
-            },
-            ContentBlock::ResourceLink(link) => format!("[Resource {}: {}]", link.name, link.uri),
-            _ => "[Content of an unknown kind not shown]".to_string(),
-        })
+        .map(describe)
         .collect::<Vec<_>>()
         .join("\n\n")
+}
+
+/// The block as text, images and other files only described.
+fn describe(block: ContentBlock) -> String {
+    match block {
+        ContentBlock::Text(text) => text.text,
+        ContentBlock::Image(image) => format!("[An image ({}) not shown]", image.mime_type),
+        ContentBlock::Audio(audio) => format!("[Audio ({}) not shown]", audio.mime_type),
+        ContentBlock::Resource(resource) => match resource.resource {
+            ResourceContents::TextResourceContents { uri, text, .. } => {
+                format!("[Resource {uri}]\n{text}")
+            }
+            ResourceContents::BlobResourceContents { uri, mime_type, .. } => format!(
+                "[Resource {uri} ({}) not shown]",
+                mime_type.as_deref().unwrap_or("binary")
+            ),
+            _ => "[A resource of an unknown kind not shown]".to_string(),
+        },
+        ContentBlock::ResourceLink(link) => format!("[Resource {}: {}]", link.name, link.uri),
+        _ => "[Content of an unknown kind not shown]".to_string(),
+    }
 }
 
 /// Lowercase ASCII letters and digits, separated by single `_`.
@@ -494,7 +690,7 @@ mod tests {
     }
 
     fn tools(servers: Vec<McpServerTools>) -> McpTools {
-        McpTools::build(None, servers)
+        McpTools::build(None, None, servers)
     }
 
     #[test]
@@ -617,36 +813,200 @@ mod tests {
         );
     }
 
-    #[test]
-    fn converts_results() {
-        let text = |t: &str| ContentBlock::text(t);
-        let value = |content: Vec<ContentBlock>, structured: Option<Value>| {
-            let mut result = CallToolResult::success(content);
-            result.structured_content = structured;
-            result_value(result).map(|value| match value {
-                ResultValue::Text(text) => json!({"text": text}),
-                ResultValue::Json(json) => json!({"json": json}),
-            })
+    /// What the model gets of a result with `content` and `structured` content: the value as
+    /// JSON, and the image.
+    async fn receive(
+        content: Vec<ContentBlock>,
+        structured: Option<Value>,
+    ) -> (Option<Value>, Option<Image>) {
+        let extractor = Arc::new(DocumentExtractor::new(None, None));
+        let tools = McpTools::build(None, Some(extractor), vec![server("Files", &["get"])]);
+        let mut result = CallToolResult::success(content);
+        result.structured_content = structured;
+        let received = match tools.receive(&tools.servers[0], result).await {
+            Ok(received) => received,
+            Err(_) => panic!("receiving failed"),
         };
+        let value = received.value.map(|value| match value {
+            ResultValue::Text(text) => json!({"text": text}),
+            ResultValue::Json(json) => json!({"json": json}),
+        });
+        (value, received.image)
+    }
+
+    async fn value(content: Vec<ContentBlock>, structured: Option<Value>) -> Option<Value> {
+        receive(content, structured).await.0
+    }
+
+    fn text(text: &str) -> ContentBlock {
+        ContentBlock::text(text)
+    }
+
+    fn blob(uri: &str, mime_type: Option<&str>, content: &[u8]) -> ContentBlock {
+        let resource = ResourceContents::blob(BASE64.encode(content), uri);
+        ContentBlock::resource(match mime_type {
+            Some(mime_type) => resource.with_mime_type(mime_type),
+            None => resource,
+        })
+    }
+
+    #[tokio::test]
+    async fn converts_results() {
         assert_eq!(
-            value(vec![text("one"), text("two")], None),
+            value(vec![text("one"), text("two")], None).await,
             Some(json!({"text": "one\n\ntwo"}))
         );
         // Tools often return JSON as text.
         assert_eq!(
-            value(vec![text(" [1, {\"a\": 2}]")], None),
+            value(vec![text(" [1, {\"a\": 2}]")], None).await,
             Some(json!({"json": [1, {"a": 2}]}))
         );
         assert_eq!(
-            value(vec![text("{not JSON}")], None),
+            value(vec![text("{not JSON}")], None).await,
             Some(json!({"text": "{not JSON}"}))
         );
-        assert_eq!(value(vec![text("42")], None), Some(json!({"text": "42"})));
         assert_eq!(
-            value(vec![text("summary")], Some(json!({"a": 1}))),
+            value(vec![text("42")], None).await,
+            Some(json!({"text": "42"}))
+        );
+        assert_eq!(
+            value(vec![text("summary")], Some(json!({"a": 1}))).await,
             Some(json!({"json": {"a": 1}}))
         );
-        assert_eq!(value(Vec::new(), None), None);
+        assert_eq!(value(Vec::new(), None).await, None);
+    }
+
+    #[tokio::test]
+    async fn shows_the_first_image() {
+        let png = image::test_png(2, 1, false);
+        let other = image::test_png(3, 1, false);
+        let (value, image) = receive(
+            vec![
+                text("Logo"),
+                ContentBlock::image(BASE64.encode(&png), "image/png"),
+                blob("x://other.png", Some("image/png"), &other),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(
+            value,
+            Some(
+                json!({"text": "Logo\n\n[Image: PNG image, 2 × 1 px, shown to you]\n\n\
+                [Resource x://other.png (image/png) not shown, only the first image of a \
+                result is]"})
+            )
+        );
+        assert_eq!(image.unwrap().data, BASE64.encode(&png));
+
+        // Also from a resource, and with structured content.
+        let (value, image) = receive(
+            vec![blob("x://logo", None, &png)],
+            Some(json!({"name": "logo"})),
+        )
+        .await;
+        assert_eq!(value, Some(json!({"json": {"name": "logo"}})));
+        assert_eq!(image.unwrap().data, BASE64.encode(&png));
+    }
+
+    #[test]
+    fn tells_file_kinds() {
+        let kind = |mime_type: Option<&str>, content: &[u8]| match file_kind(mime_type, content) {
+            Some(FileKind::Image) => "image",
+            Some(FileKind::Document(mime_type)) => mime_type,
+            None => "none",
+        };
+        let png = image::test_png(1, 1, false);
+        // By the signature first, whatever the server declares
+        assert_eq!(kind(Some("application/octet-stream"), &png), "image");
+        assert_eq!(kind(Some("image/x-png"), &png), "image");
+        assert_eq!(kind(Some("text/plain"), b"%PDF-1.7"), "application/pdf");
+        // Else by the declared type, without parameters and in any case
+        let junk = b"\r\n%PDF-1.7";
+        assert_eq!(kind(Some("application/pdf"), junk), "application/pdf");
+        assert_eq!(
+            kind(Some("Application/PDF; charset=binary"), junk),
+            "application/pdf"
+        );
+        assert_eq!(kind(Some("application/octet-stream"), junk), "none");
+        assert_eq!(kind(Some("image/png"), b"data"), "none");
+        assert_eq!(kind(None, b"data"), "none");
+    }
+
+    #[tokio::test]
+    async fn describes_other_files() {
+        let (value, image) = receive(
+            vec![
+                ContentBlock::image(BASE64.encode("<svg/>"), "image/svg+xml"),
+                ContentBlock::image("not base64!", "image/png"),
+                ContentBlock::image(BASE64.encode("\u{89}PNG broken"), "image/png"),
+                blob("x://a.zip", Some("application/zip"), b"PK"),
+                blob("x://a.bin", None, b"data"),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(
+            value,
+            Some(json!({"text": "[Image (image/svg+xml) not shown]\n\n\
+                [Image (image/png) not shown, it is not valid base64]\n\n\
+                [Image (image/png) not shown]\n\n\
+                [Resource x://a.zip (application/zip) not shown]\n\n\
+                [Resource x://a.bin (binary) not shown]"}))
+        );
+        assert!(image.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn converts_documents() {
+        const TEXT_PDF: &[u8] = include_bytes!("../../../tests/fixtures/text.pdf");
+        let converted = "<!-- page 1 -->\n\nRepolupe PDF test The rate limit is 42 requests.";
+        assert_eq!(
+            value(
+                vec![
+                    text("Attachment 1"),
+                    blob("x://a.pdf", Some("application/pdf"), TEXT_PDF)
+                ],
+                None
+            )
+            .await,
+            Some(json!({"text": format!(
+                "Attachment 1\n\n[Resource x://a.pdf (application/pdf), as Markdown]\n\n\
+                {converted}"
+            )}))
+        );
+        // Recognized without a MIME type, or with a generic one
+        assert_eq!(
+            value(vec![blob("x://a", None, TEXT_PDF)], None).await,
+            Some(json!({"text": format!(
+                "[Resource x://a (application/pdf), as Markdown]\n\n{converted}"
+            )}))
+        );
+        assert_eq!(
+            value(
+                vec![blob("x://a", Some("application/octet-stream"), TEXT_PDF)],
+                None
+            )
+            .await,
+            Some(json!({"text": format!(
+                "[Resource x://a (application/pdf), as Markdown]\n\n{converted}"
+            )}))
+        );
+        assert_eq!(
+            value(
+                vec![blob(
+                    "x://a.pdf",
+                    Some("application/pdf"),
+                    b"%PDF-1.7 broken"
+                )],
+                None
+            )
+            .await,
+            Some(
+                json!({"text": "[Resource x://a.pdf could not be converted to text. The \
+                file could not be converted, it may be damaged or encrypted.]"})
+            )
+        );
     }
 
     #[test]

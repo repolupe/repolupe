@@ -207,7 +207,7 @@ struct RepositoryArg {
 pub(crate) struct ToolOutput {
     pub(crate) content: String,
     /// The image a successful [`READ_FILE`] or [`READ_ATTACHMENT`] call read, or the page of a
-    /// PDF it rendered, for the model to look at. Not stored with the call, unlike `content`,
+    /// PDF it rendered, or the first image an MCP tool returned, for the model to look at. Not stored with the call, unlike `content`,
     /// which says what it is.
     pub(crate) image: Option<Image>,
     pub(crate) is_error: bool,
@@ -313,13 +313,15 @@ impl RepositoryTools {
         self
     }
 
-    /// Lets the model call the tools of the user's MCP `servers`, connecting with `client`.
+    /// Lets the model call the tools of the user's MCP `servers`, connecting with `client`, the
+    /// documents in their results converted by `extractor`.
     pub(crate) fn with_mcp_servers(
         mut self,
         client: Arc<McpClient>,
+        extractor: Arc<DocumentExtractor>,
         servers: Vec<McpServerTools>,
     ) -> Self {
-        self.mcp = mcp::McpTools::new(client, servers);
+        self.mcp = mcp::McpTools::new(client, extractor, servers);
         self
     }
 

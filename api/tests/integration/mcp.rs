@@ -1,5 +1,7 @@
-use super::mock_llm::{MockLlm, text_response, tool_result, tool_use_response};
-use super::mock_mcp::{FORBIDDEN, HOLD, INSUFFICIENT_SCOPE, LOSE_RESULT, McpAuth, MockMcp, TOKEN};
+use super::mock_llm::{MockLlm, text_response, tool_result, tool_result_image, tool_use_response};
+use super::mock_mcp::{
+    FILES, FORBIDDEN, HOLD, INSUFFICIENT_SCOPE, LOSE_RESULT, McpAuth, MockMcp, TOKEN,
+};
 use super::support::{TestApp, TestClient};
 use axum::http::StatusCode;
 use serde_json::{Value, json};
@@ -1087,6 +1089,34 @@ async fn reports_failed_tool_calls(db: SqlitePool) {
     let result = tool_result(&llm.requests()[1]);
     assert_eq!(result["content"], "text is missing");
     assert_eq!(result["is_error"], true);
+}
+
+#[sqlx::test]
+async fn shows_images_and_converts_documents_of_results(db: SqlitePool) {
+    let app = TestApp::new(db).await;
+    let admin = app.admin();
+    let mcp = MockMcp::start(McpAuth::None).await;
+    let llm = MockLlm::start(vec![
+        tool_use_response("toolu_1", "mcp__echo__echo", json!({"text": FILES})),
+        text_response("A blank image and a PDF."),
+    ])
+    .await;
+    app.configure_llm(&llm).await;
+    create(&admin, "Echo", &mcp.url, None).await;
+
+    let answer = ask(&admin, "What are the files?").await;
+    assert_eq!(answer["status"], "COMPLETED", "{answer}");
+    let request = &llm.requests()[1];
+    let result = tool_result(request);
+    assert_eq!(
+        result["content"],
+        "Stored in `$results[1]` for run_script as a string. Here is all of it:\nTwo files\n\n\
+        [Image: PNG image, 2 × 1 px, shown to you]\n\n\
+        [Resource mock://text.pdf (application/pdf), as Markdown]\n\n\
+        <!-- page 1 -->\n\nRepolupe PDF test The rate limit is 42 requests."
+    );
+    let image = tool_result_image(request);
+    assert_eq!(image["source"]["media_type"], "image/png", "{image}");
 }
 
 #[sqlx::test]

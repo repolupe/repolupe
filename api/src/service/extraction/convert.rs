@@ -18,6 +18,10 @@ const FAILED: &str = "The file could not be converted, it may be damaged or encr
 const NO_TEXT: &str = "The file contains no text";
 const NO_TEXT_WITHOUT_OCR: &str =
     "The file contains no text. It may be a scan, and text recognition (OCR) is turned off";
+/// Shown to the model when Mistral is unavailable for a document converted right away, see
+/// [`DocumentExtractor::convert_now`].
+const OCR_UNAVAILABLE: &str =
+    "The file has scanned pages, and text recognition (OCR) is unavailable right now";
 
 /// Mistral could not be reached, or refused the API key, so the document is converted later.
 #[derive(Debug, thiserror::Error)]
@@ -94,6 +98,31 @@ impl DocumentExtractor {
         result
     }
 
+    /// Converts `content`, a document of `mime_type` (see [`super::document_type`]), right
+    /// away and without storing the Markdown, e.g. a file a tool of an MCP server returned.
+    /// Waits for a conversion that is running, but fails if it is not done within `timeout`
+    /// with the wait, and names the document `label` in the logs. A conversion by xberg that
+    /// runs out of time keeps going until it ends, like one of [`Self::extract`] that does.
+    pub(crate) async fn convert_now(
+        &self,
+        label: &str,
+        content: Vec<u8>,
+        mime_type: &str,
+        timeout: Duration,
+    ) -> DocumentExtraction {
+        let settings = self.settings();
+        let extract = self.extract(&settings, label, content, mime_type);
+        match tokio::time::timeout(timeout, extract).await {
+            Ok(Ok(extracted)) => extracted.extraction,
+            // Logged by `extract`.
+            Ok(Err(_)) => failed(OCR_UNAVAILABLE),
+            Err(_) => {
+                tracing::info!("Did not convert {label} within {timeout:?}");
+                failed(&too_slow(timeout))
+            }
+        }
+    }
+
     /// See [`Self::extract`].
     async fn convert(
         &self,
@@ -168,6 +197,13 @@ fn failed(error: &str) -> DocumentExtraction {
     }
 }
 
+/// The error of a conversion that did not end within `timeout`.
+fn too_slow(timeout: Duration) -> String {
+    let minutes = timeout.as_millis().div_ceil(60_000);
+    let unit = if minutes == 1 { "minute" } else { "minutes" };
+    format!("Converting the file took longer than {minutes} {unit}")
+}
+
 /// Converts `content` to Markdown with xberg. The permit is moved into the task, so a timed
 /// out conversion keeps it until it ends.
 async fn convert_natively(
@@ -192,12 +228,7 @@ async fn convert_natively(
             tracing::error!("Document extraction panicked: {e}");
             return Err(FAILED.to_string());
         }
-        Err(_) => {
-            return Err(format!(
-                "Converting the file took longer than {} minutes",
-                EXTRACTION_TIMEOUT.as_secs() / 60
-            ));
-        }
+        Err(_) => return Err(too_slow(EXTRACTION_TIMEOUT)),
     };
     let mut result = result.map_err(|e| {
         tracing::warn!("Document extraction failed: {e}");
@@ -307,6 +338,33 @@ mod tests {
         let result = extract_with(&extractor, pdf).await;
         let calls = requests.lock().unwrap().len();
         (result, calls)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn converts_now_within_the_timeout() {
+        let extractor = DocumentExtractor::new(None, None);
+        let timeout = Duration::from_mins(2);
+        let extraction = extractor
+            .convert_now("test.pdf", TEXT_PDF.to_vec(), PDF, timeout)
+            .await;
+        assert!(completed(extraction).0.contains("The rate limit is 42"));
+
+        // Waiting for a conversion that is running counts.
+        let _running = extractor.permit().await;
+        let extraction = extractor
+            .convert_now(
+                "test.pdf",
+                TEXT_PDF.to_vec(),
+                PDF,
+                Duration::from_millis(50),
+            )
+            .await;
+        assert_eq!(
+            extraction,
+            DocumentExtraction::Failed {
+                error: "Converting the file took longer than 1 minute".to_string()
+            }
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
