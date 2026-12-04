@@ -15,6 +15,12 @@
 //! with earlier settings, if any, is still read. Extractions no repository refers to are removed
 //! by [`remove_unused`].
 //!
+//! Documents in the results of MCP tools are converted right away when a tool returns them
+//! (see [`DocumentExtractor::convert_now`]), and their extractions stored by blob too. They are
+//! recorded in `mcp_documents` when they were last returned, which keeps the extraction for
+//! [`MCP_DOCUMENT_RETENTION`], and shares it with the repositories and attachments containing
+//! the same file.
+//!
 //! Attachments of a supported type are converted too, as soon as they are uploaded and before
 //! the documents of repositories, since someone is waiting for them in a chat. Their blob is the
 //! one the file gets when the model saves it to a repository (see
@@ -54,6 +60,10 @@ pub(crate) const MAX_DOCUMENT_SIZE: u64 = 100 * 1024 * 1024;
 /// Unused extractions are kept this long after they were made, so a document that is added
 /// back soon, e.g. by a reverted commit, is not converted again.
 const UNUSED_GRACE_PERIOD: Duration = Duration::from_hours(1);
+
+/// The extractions of documents that tools of MCP servers returned are kept this long after
+/// one last did, see [`DocumentExtractor::convert_now`].
+pub(crate) const MCP_DOCUMENT_RETENTION: Duration = Duration::from_hours(30 * 24);
 
 /// A scanned invoice without text, recognized by [`check_ocr`].
 const SAMPLE_SCAN: &[u8] = include_bytes!("sample_scan.pdf");
@@ -136,9 +146,16 @@ pub(crate) async fn check_ocr(ocr: &OcrConfig) -> Result<(), String> {
     Ok(())
 }
 
-/// Removes the extractions no repository refers to anymore.
+/// Removes the extractions no repository refers to anymore, nor an MCP tool returned within
+/// [`MCP_DOCUMENT_RETENTION`].
 pub(crate) async fn remove_unused(db: &DatabasePool) -> Result<(), AppError> {
-    let cutoff = Utc::now() - UNUSED_GRACE_PERIOD;
+    let now = Utc::now();
+    let forgotten =
+        repository::document::delete_unused_mcp_documents(db, now - MCP_DOCUMENT_RETENTION).await?;
+    if forgotten > 0 {
+        tracing::info!("Forgot {forgotten} documents MCP tools returned");
+    }
+    let cutoff = now - UNUSED_GRACE_PERIOD;
     let removed = repository::document::delete_unused_extractions(db, cutoff).await?;
     if removed > 0 {
         tracing::info!("Removed {removed} unused document extractions");

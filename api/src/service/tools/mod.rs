@@ -532,7 +532,7 @@ impl Invocation<'_> {
             Call::SaveAttachment(args) => save_attachment::run(self, args).await,
             Call::ReadAttachment(args) => read_attachment::run(self, args).await,
             Call::RunScript(args) => run_script::run(self, args).await,
-            Call::Mcp(args) => self.mcp.run(args, self.results).await,
+            Call::Mcp(args) => self.mcp.run(args, self.db, self.results).await,
         };
         result.unwrap_or_else(|e| self.error_output(e))
     }

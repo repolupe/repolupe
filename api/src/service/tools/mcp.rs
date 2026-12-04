@@ -20,6 +20,7 @@ use super::support::results::{ResultValue, StoredResults};
 use super::support::{MAX_OUTPUT_CHARS, format_size};
 use super::{Call, ToolError, ToolOutput};
 use crate::config::error::AppError;
+use crate::config::state::DatabasePool;
 use crate::model::document_extraction::DocumentExtraction;
 use crate::model::mcp_server::McpTool;
 use crate::service::extraction::{self, DocumentExtractor, MAX_DOCUMENT_SIZE};
@@ -212,6 +213,7 @@ impl McpTools {
     pub(super) async fn run(
         &self,
         args: &Args,
+        db: &DatabasePool,
         results: &StoredResults,
     ) -> Result<ToolOutput, ToolError> {
         let server = &self.servers[args.server];
@@ -248,7 +250,7 @@ impl McpTools {
         if result.is_error == Some(true) {
             return Err(ToolError::Invalid(error_text(result)));
         }
-        let received = self.receive(server, result).await?;
+        let received = self.receive(server, db, result).await?;
         let content = match received.value {
             Some(value) => results.store(value)?,
             None => "The tool returned nothing.".to_string(),
@@ -266,6 +268,7 @@ impl McpTools {
     async fn receive(
         &self,
         server: &Server,
+        db: &DatabasePool,
         result: CallToolResult,
     ) -> Result<Received, ToolError> {
         let structured = result.structured_content;
@@ -279,7 +282,7 @@ impl McpTools {
                         mime_type: Some(block.mime_type),
                         data: block.data,
                     };
-                    self.read_file(server, file, &mut image, false).await?
+                    self.read_file(server, db, file, &mut image, false).await?
                 }
                 ContentBlock::Resource(resource) => match resource.resource {
                     ResourceContents::BlobResourceContents {
@@ -294,7 +297,8 @@ impl McpTools {
                             data: blob,
                         };
                         let convert = structured.is_none();
-                        self.read_file(server, file, &mut image, convert).await?
+                        self.read_file(server, db, file, &mut image, convert)
+                            .await?
                     }
                     resource => describe(ContentBlock::resource(resource)),
                 },
@@ -310,10 +314,11 @@ impl McpTools {
     }
 
     /// The text for `file`, a file in a result. An image is put into `image` if there is none
-    /// yet, a document converted to Markdown if `convert`.
+    /// yet, a document converted to Markdown if `convert` (its extraction stored in `db`).
     async fn read_file(
         &self,
         server: &Server,
+        db: &DatabasePool,
         file: File,
         image: &mut Option<Image>,
         convert: bool,
@@ -367,7 +372,7 @@ impl McpTools {
                 })?;
                 let log_label = format!("a document of MCP server {}", server.target.id);
                 let extraction = extractor
-                    .convert_now(&log_label, content, mime_type, CONVERSION_TIMEOUT)
+                    .convert_now(db, &log_label, content, mime_type, CONVERSION_TIMEOUT)
                     .await;
                 Ok(match extraction {
                     DocumentExtraction::Completed { markdown, ocr } => {
@@ -823,7 +828,8 @@ mod tests {
         let tools = McpTools::build(None, Some(extractor), vec![server("Files", &["get"])]);
         let mut result = CallToolResult::success(content);
         result.structured_content = structured;
-        let received = match tools.receive(&tools.servers[0], result).await {
+        let db = crate::service::tools::test_db();
+        let received = match tools.receive(&tools.servers[0], &db, result).await {
             Ok(received) => received,
             Err(_) => panic!("receiving failed"),
         };

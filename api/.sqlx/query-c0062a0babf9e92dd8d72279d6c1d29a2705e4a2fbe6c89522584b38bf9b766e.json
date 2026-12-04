@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO mcp_documents (blob_oid, used_at)\n           VALUES ($1, $2)\n           ON CONFLICT (blob_oid) DO UPDATE SET used_at = excluded.used_at",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "c0062a0babf9e92dd8d72279d6c1d29a2705e4a2fbe6c89522584b38bf9b766e"
+}

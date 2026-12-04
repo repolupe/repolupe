@@ -4,8 +4,12 @@
 use super::settings::{Converter, Settings};
 use super::{DocumentExtractor, join_pages, page_marker};
 use crate::config::init::OcrEngine;
+use crate::config::state::DatabasePool;
 use crate::model::document_extraction::DocumentExtraction;
+use crate::repository;
+use crate::service::mirror;
 use crate::service::mistral_ocr::MistralError;
+use chrono::Utc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::OwnedSemaphorePermit;
@@ -22,6 +26,11 @@ const NO_TEXT_WITHOUT_OCR: &str =
 /// [`DocumentExtractor::convert_now`].
 const OCR_UNAVAILABLE: &str =
     "The file has scanned pages, and text recognition (OCR) is unavailable right now";
+
+/// Shown to the model when a document converted right away is not done in time, but will be,
+/// see [`DocumentExtractor::convert_now`].
+const STILL_CONVERTING: &str = "It is still being converted, so the text may be there when the tool returns the file again \
+    in a few minutes";
 
 /// Mistral could not be reached, or refused the API key, so the document is converted later.
 #[derive(Debug, thiserror::Error)]
@@ -82,6 +91,19 @@ impl DocumentExtractor {
         mime_type: &str,
     ) -> Result<Extracted, OcrUnavailable> {
         let permit = self.permit().await;
+        self.extract_with(settings, permit, label, content, mime_type)
+            .await
+    }
+
+    /// [`Self::extract`] with the `permit` it waited for.
+    async fn extract_with(
+        &self,
+        settings: &Settings,
+        permit: OwnedSemaphorePermit,
+        label: &str,
+        content: Vec<u8>,
+        mime_type: &str,
+    ) -> Result<Extracted, OcrUnavailable> {
         // After waiting for the permit, so only the conversion is timed.
         let started = Instant::now();
         let result = self.convert(settings, permit, content, mime_type).await;
@@ -99,26 +121,106 @@ impl DocumentExtractor {
     }
 
     /// Converts `content`, a document of `mime_type` (see [`super::document_type`]), right
-    /// away and without storing the Markdown, e.g. a file a tool of an MCP server returned.
-    /// Waits for a conversion that is running, but fails if it is not done within `timeout`
-    /// with the wait, and names the document `label` in the logs. A conversion by xberg that
-    /// runs out of time keeps going until it ends, like one of [`Self::extract`] that does.
+    /// away, e.g. a file a tool of an MCP server returned. The extraction is stored by the
+    /// content's blob like those of repositories, so a file is converted once, and kept for
+    /// [`super::MCP_DOCUMENT_RETENTION`] after it was last returned (see
+    /// [`super::remove_unused`]). Waits for a conversion that is running, but fails if it is
+    /// not done within `timeout` with the wait, and names the document `label` in the logs. A
+    /// conversion that has started when the time is up keeps going and stores its result, so
+    /// the next call with the same file gets it. The stored extractions only save work, so
+    /// errors of the database are logged, and the document converted without them.
     pub(crate) async fn convert_now(
-        &self,
+        self: &Arc<Self>,
+        db: &DatabasePool,
         label: &str,
         content: Vec<u8>,
-        mime_type: &str,
+        mime_type: &'static str,
         timeout: Duration,
     ) -> DocumentExtraction {
+        let deadline = tokio::time::Instant::now() + timeout;
         let settings = self.settings();
-        let extract = self.extract(&settings, label, content, mime_type);
-        match tokio::time::timeout(timeout, extract).await {
-            Ok(Ok(extracted)) => extracted.extraction,
-            // Logged by `extract`.
-            Ok(Err(_)) => failed(OCR_UNAVAILABLE),
+        let hashed = tokio::task::spawn_blocking(move || {
+            let blob_oid = mirror::blob_oid(&content);
+            (content, blob_oid)
+        })
+        .await;
+        let (content, blob_oid) = match hashed {
+            Ok((content, Ok(blob_oid))) => (content, Some(blob_oid)),
+            Ok((content, Err(e))) => {
+                tracing::error!("Failed to hash {label}, converting it without storing it: {e}");
+                (content, None)
+            }
+            Err(e) => {
+                tracing::error!("Hashing {label} failed: {e}");
+                return failed(FAILED);
+            }
+        };
+        let label = match &blob_oid {
+            Some(blob_oid) => format!("{label} ({blob_oid})"),
+            None => label.to_string(),
+        };
+        if let Some(blob_oid) = &blob_oid {
+            // Before reading the extraction, so it is not removed in between.
+            let used = repository::document::use_mcp_document(db, blob_oid, Utc::now()).await;
+            if let Err(e) = used {
+                tracing::error!("Failed to record that an MCP tool returned {label}: {e}");
+            }
+        }
+        let stored = || stored_extraction(db, blob_oid.as_deref(), &settings.current, &label);
+        if let Some(extraction) = stored().await {
+            return extraction;
+        }
+        let Ok(permit) = tokio::time::timeout_at(deadline, self.permit()).await else {
+            tracing::info!("Did not convert {label} within {timeout:?}, it waited for others");
+            return failed(&too_slow(timeout));
+        };
+        // Another call may have converted the same file in the meantime.
+        if let Some(extraction) = stored().await {
+            return extraction;
+        }
+        let task = tokio::spawn({
+            let extractor = self.clone();
+            let db = db.clone();
+            let label = label.clone();
+            async move {
+                let extracted = extractor
+                    .extract_with(&settings, permit, &label, content, mime_type)
+                    .await;
+                let Extracted {
+                    extraction,
+                    converter,
+                } = match extracted {
+                    Ok(extracted) => extracted,
+                    // Logged by `extract_with`, and not stored, so the next call tries again.
+                    Err(_) => return failed(OCR_UNAVAILABLE),
+                };
+                if let Some(blob_oid) = blob_oid {
+                    let extractor = settings.extractor_of(converter);
+                    let saved = repository::document::save_extraction(
+                        &db,
+                        &blob_oid,
+                        &extraction,
+                        extractor,
+                    )
+                    .await;
+                    if let Err(e) = saved {
+                        tracing::error!("Failed to store the extraction of {label}: {e}");
+                    }
+                }
+                extraction
+            }
+        });
+        match tokio::time::timeout_at(deadline, task).await {
+            Ok(Ok(extraction)) => extraction,
+            Ok(Err(e)) => {
+                tracing::error!("Converting {label} panicked: {e}");
+                failed(FAILED)
+            }
             Err(_) => {
-                tracing::info!("Did not convert {label} within {timeout:?}");
-                failed(&too_slow(timeout))
+                tracing::info!(
+                    "Did not convert {label} within {timeout:?}, it is still converting"
+                );
+                failed(&format!("{}. {STILL_CONVERTING}", too_slow(timeout)))
             }
         }
     }
@@ -187,6 +289,28 @@ impl DocumentExtractor {
                 Ok(failed(FAILED))
             }
             Err(MistralError::Unavailable(error)) => Err(OcrUnavailable(error)),
+        }
+    }
+}
+
+/// The extraction of the document with `blob_oid` if one of `extractors` made it, see
+/// [`DocumentExtractor::convert_now`]. An error of the database is only logged, as `None`.
+async fn stored_extraction(
+    db: &DatabasePool,
+    blob_oid: Option<&str>,
+    extractors: &[String],
+    label: &str,
+) -> Option<DocumentExtraction> {
+    let stored = repository::document::get_current_extraction(db, blob_oid?, extractors).await;
+    match stored {
+        Ok(Some(extraction)) => {
+            tracing::debug!("Reused the extraction of {label}");
+            Some(extraction)
+        }
+        Ok(None) => None,
+        Err(e) => {
+            tracing::error!("Failed to read the extraction of {label}: {e}");
+            None
         }
     }
 }
@@ -293,6 +417,7 @@ mod tests {
     use crate::service::extraction::SAMPLE_SCAN;
     use crate::service::extraction::tests::ocr;
     use crate::service::mistral_ocr::mock;
+    use crate::service::tools::test_db;
     use axum::http::StatusCode;
     use serde_json::json;
 
@@ -342,29 +467,118 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn converts_now_within_the_timeout() {
-        let extractor = DocumentExtractor::new(None, None);
-        let timeout = Duration::from_mins(2);
-        let extraction = extractor
-            .convert_now("test.pdf", TEXT_PDF.to_vec(), PDF, timeout)
-            .await;
+        let extractor = Arc::new(DocumentExtractor::new(None, None));
+        let db = test_db();
+        let convert = |pdf: &[u8], timeout| {
+            extractor.convert_now(&db, "test.pdf", pdf.to_vec(), PDF, timeout)
+        };
+        let extraction = convert(TEXT_PDF, Duration::from_mins(2)).await;
         assert!(completed(extraction).0.contains("The rate limit is 42"));
 
         // Waiting for a conversion that is running counts.
-        let _running = extractor.permit().await;
-        let extraction = extractor
-            .convert_now(
-                "test.pdf",
-                TEXT_PDF.to_vec(),
-                PDF,
-                Duration::from_millis(50),
-            )
-            .await;
+        let running = extractor.permit().await;
+        let extraction = convert(PAGES_PDF, Duration::from_millis(50)).await;
         assert_eq!(
             extraction,
             DocumentExtraction::Failed {
                 error: "Converting the file took longer than 1 minute".to_string()
             }
         );
+        // A file converted before is not converted again.
+        let extraction = convert(TEXT_PDF, Duration::from_millis(50)).await;
+        assert!(completed(extraction).0.contains("The rate limit is 42"));
+        drop(running);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn converts_now_when_the_database_fails() {
+        let extractor = Arc::new(DocumentExtractor::new(None, None));
+        // Without the tables, so every query fails.
+        let db = sqlx::sqlite::SqlitePoolOptions::new()
+            .connect_lazy("sqlite::memory:")
+            .unwrap();
+        let extraction = extractor
+            .convert_now(
+                &db,
+                "test.pdf",
+                TEXT_PDF.to_vec(),
+                PDF,
+                Duration::from_mins(2),
+            )
+            .await;
+        assert!(completed(extraction).0.contains("The rate limit is 42"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stores_conversions_that_run_out_of_time() {
+        let extractor = Arc::new(DocumentExtractor::new(None, None));
+        let db = test_db();
+        // Started right away, since no other conversion is running, but not done.
+        let extraction = extractor
+            .convert_now(&db, "test.pdf", TEXT_PDF.to_vec(), PDF, Duration::ZERO)
+            .await;
+        assert_eq!(
+            extraction,
+            DocumentExtraction::Failed {
+                error: format!(
+                    "Converting the file took longer than 0 minutes. {STILL_CONVERTING}"
+                )
+            }
+        );
+        let blob_oid = mirror::blob_oid(TEXT_PDF).unwrap();
+        let current = &extractor.settings().current;
+        let stored = tokio::time::timeout(Duration::from_mins(1), async {
+            loop {
+                let stored = repository::document::get_current_extraction(&db, &blob_oid, current)
+                    .await
+                    .unwrap();
+                match stored {
+                    Some(stored) => break stored,
+                    None => tokio::time::sleep(Duration::from_millis(20)).await,
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(completed(stored).0.contains("The rate limit is 42"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn keeps_conversions_while_mcp_tools_return_them() {
+        let extractor = Arc::new(DocumentExtractor::new(None, None));
+        let db = test_db();
+        extractor
+            .convert_now(
+                &db,
+                "test.pdf",
+                TEXT_PDF.to_vec(),
+                PDF,
+                Duration::from_mins(2),
+            )
+            .await;
+        let blob_oid = mirror::blob_oid(TEXT_PDF).unwrap();
+        let current = &extractor.settings().current;
+        let stored = async || {
+            repository::document::get_current_extraction(&db, &blob_oid, current)
+                .await
+                .unwrap()
+                .is_some()
+        };
+        let removed_at = async |at: chrono::DateTime<Utc>| {
+            let forgotten = at - super::super::MCP_DOCUMENT_RETENTION;
+            repository::document::delete_unused_mcp_documents(&db, forgotten)
+                .await
+                .unwrap();
+            repository::document::delete_unused_extractions(&db, at)
+                .await
+                .unwrap();
+        };
+
+        // Kept for the retention after the last use, however old the extraction.
+        removed_at(Utc::now() + Duration::from_hours(24 * 29)).await;
+        assert!(stored().await);
+        removed_at(Utc::now() + Duration::from_hours(24 * 31)).await;
+        assert!(!stored().await);
     }
 
     #[tokio::test(flavor = "multi_thread")]

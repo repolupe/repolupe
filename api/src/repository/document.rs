@@ -372,15 +372,75 @@ pub(crate) async fn get_extraction(
     )
     .fetch_optional(db)
     .await?;
-    Ok(row.and_then(|row| match row.status {
+    Ok(row.and_then(|row| extraction(row.status, row.markdown, row.ocr, row.error)))
+}
+
+/// The extraction of `blob_oid` if one of `extractors` made it.
+pub(crate) async fn get_current_extraction(
+    db: &DatabasePool,
+    blob_oid: &str,
+    extractors: &[String],
+) -> Result<Option<DocumentExtraction>, AppError> {
+    let extractors = Json(extractors);
+    let row = sqlx::query!(
+        r#"SELECT status AS "status: DocumentExtractionStatus", markdown, ocr, error
+           FROM document_extractions
+           WHERE blob_oid = $1 AND extractor IN (SELECT value FROM json_each($2))"#,
+        blob_oid,
+        extractors,
+    )
+    .fetch_optional(db)
+    .await?;
+    Ok(row.and_then(|row| extraction(row.status, row.markdown, row.ocr, row.error)))
+}
+
+/// The extraction stored in the columns of `document_extractions`.
+fn extraction(
+    status: DocumentExtractionStatus,
+    markdown: Option<String>,
+    ocr: Option<bool>,
+    error: Option<String>,
+) -> Option<DocumentExtraction> {
+    match status {
         DocumentExtractionStatus::Completed => Some(DocumentExtraction::Completed {
-            markdown: row.markdown?,
-            ocr: row.ocr?,
+            markdown: markdown?,
+            ocr: ocr?,
         }),
-        DocumentExtractionStatus::Failed => Some(DocumentExtraction::Failed { error: row.error? }),
+        DocumentExtractionStatus::Failed => Some(DocumentExtraction::Failed { error: error? }),
         // Only for clients, the column's CHECK rules it out.
         DocumentExtractionStatus::Unknown => None,
-    }))
+    }
+}
+
+/// Records that a tool of an MCP server returned the document with `blob_oid` at `used_at`, so
+/// its extraction is kept (see [`delete_unused_extractions`]).
+pub(crate) async fn use_mcp_document(
+    db: &DatabasePool,
+    blob_oid: &str,
+    used_at: DateTime<Utc>,
+) -> Result<(), AppError> {
+    sqlx::query!(
+        r#"INSERT INTO mcp_documents (blob_oid, used_at)
+           VALUES ($1, $2)
+           ON CONFLICT (blob_oid) DO UPDATE SET used_at = excluded.used_at"#,
+        blob_oid,
+        used_at,
+    )
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Forgets the documents MCP tools last returned before `used_before`, so their extractions
+/// can be removed. Returns how many.
+pub(crate) async fn delete_unused_mcp_documents(
+    db: &DatabasePool,
+    used_before: DateTime<Utc>,
+) -> Result<u64, AppError> {
+    let result = sqlx::query!("DELETE FROM mcp_documents WHERE used_at < $1", used_before,)
+        .execute(db)
+        .await?;
+    Ok(result.rows_affected())
 }
 
 /// The Markdown of the completed extractions of `blob_oids`. Blobs without one are left out.
@@ -402,7 +462,7 @@ pub(crate) async fn get_markdowns(
     Ok(rows)
 }
 
-/// Removes the extractions no repository or attachment refers to that were made before
+/// Removes the extractions no repository, attachment or MCP document refers to that were made before
 /// `extracted_before`, so a document that is added back soon, e.g. by a reverted commit, is not
 /// converted again.
 pub(crate) async fn delete_unused_extractions(
@@ -414,7 +474,8 @@ pub(crate) async fn delete_unused_extractions(
         r#"DELETE FROM document_extractions
            WHERE extracted_at < $1
              AND NOT EXISTS (SELECT 1 FROM repository_documents r WHERE r.blob_oid = document_extractions.blob_oid)
-             AND NOT EXISTS (SELECT 1 FROM attachments a WHERE a.blob_oid = document_extractions.blob_oid)"#,
+             AND NOT EXISTS (SELECT 1 FROM attachments a WHERE a.blob_oid = document_extractions.blob_oid)
+             AND NOT EXISTS (SELECT 1 FROM mcp_documents m WHERE m.blob_oid = document_extractions.blob_oid)"#,
         extracted_before,
     )
     .execute(db)
