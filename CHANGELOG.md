@@ -1,3 +1,8 @@
+## 1.5.0 (2026-12-08)
+
+- feat: the model can look at images in the results of MCP tools, and PDFs in them are converted to Markdown
+- feat(app): the drawer lists the 5 newest chats
+
 ## 1.4.0 (2026-11-15)
 
 - feat: an all chats page replaces the older chats page
