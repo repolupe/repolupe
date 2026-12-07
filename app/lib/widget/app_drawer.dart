@@ -11,7 +11,7 @@ import 'package:refena_flutter/refena_flutter.dart';
 import 'package:uuid/uuid.dart';
 
 /// How many of the newest chats are listed, "All chats" lists every one.
-const _chatCount = 10;
+const _chatCount = 5;
 
 /// The newest chats of the account; tapping one opens it with its messages. Below them "All chats" opens a
 /// list of all. At the bottom, the settings.
