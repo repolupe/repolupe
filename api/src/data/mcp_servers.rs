@@ -24,7 +24,7 @@ pub(crate) const SUGGESTIONS: &[Suggestion] = &[
     },
     Suggestion {
         name: "Parallel Search",
-        url: "https://search-mcp.parallel.ai/mcp",
+        url: "https://search.parallel.ai/mcp-oauth",
         kind: McpServerKind::Search,
         country_code: "US",
     },
