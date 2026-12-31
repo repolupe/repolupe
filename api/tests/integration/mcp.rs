@@ -302,6 +302,15 @@ async fn suggests_servers(db: SqlitePool) {
             "country_code": "US",
         })
     );
+    assert_eq!(
+        body[2],
+        json!({
+            "name": "Parallel Search",
+            "url": "https://search.parallel.ai/mcp-oauth",
+            "kind": "SEARCH",
+            "country_code": "US",
+        })
+    );
 }
 
 #[sqlx::test]
